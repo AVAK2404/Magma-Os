@@ -1,0 +1,1 @@
+// mgfs-core stub

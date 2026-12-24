@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/mgfs-core",
+  "crates/magma-core",
+  "crates/magma-theme",
+  "crates/magma-input",
+  "crates/magma-sys",
+  "crates/magma-launcher",
+  "crates/mgfs-cli",
+  "crates/mgfs-fuse",
+  "crates/magma-shell",
+]
+
+[workspace.package]
+edition = "2024"
