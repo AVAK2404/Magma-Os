@@ -3,4 +3,8 @@ name = "mgfs-core"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = []
+test-util = []
+
 [dependencies]

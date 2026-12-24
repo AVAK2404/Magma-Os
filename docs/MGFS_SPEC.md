@@ -657,13 +657,14 @@ If the volume mounts RW after an unclean shutdown (`CLEAN` flag unset in the sel
 | `EEXIST` | Duplicate filename on `create`/`mkdir`/`symlink` |
 | `ENOTDIR` / `EISDIR` | Directory/non-directory mismatch |
 | `ENOTEMPTY` | `rmdir` or `rename` overwrite of a non-empty directory |
-| `EINVAL` | Invalid name (`/` or `\0`), invalid mode/flags, rename cycle (into descendant), invalid offset |
+| `EINVAL` | Invalid name (`/` or `\0`), invalid caller-supplied mode/flags, rename cycle (into descendant), invalid offset |
 | `ENAMETOOLONG` | Filename `> 255` B or symlink target `> 4095` B |
 | `ENOSPC` | Zero free unreserved blocks or free inodes remaining |
 | `EFBIG` | File would exceed `1,020` non-mergeable extents or `16 TiB` logical offset |
 | `EBUSY` | Target locked by another mount/`fsck`, or removing `root_ino` |
 | `EROFS` | Write/mutation attempted on RO mount or after sticky `FAILED` commit |
-| `EIO` | Checksum failure, corrupt structure, UUID/geometry mismatch, equal-`sb_seq` disagreement, backend I/O error, or **any `fsync`/`fsyncdir` after a failed commit** |
+| `EUCLEAN` | Metadata checksum (CRC-32C) mismatch, corrupt on-disk structure, invalid magic/version, arithmetic overflow caused by corrupt on-disk metadata, UUID/geometry mismatch, or equal-`sb_seq` disagreement |
+| `EIO` | Backend/device read, write, or `sync()` I/O error, or **any `fsync`/`fsyncdir` after a failed commit** |
 | `ENOTSUP` | Hardlinks, `xattr`, ACLs, FIFOs/sockets/device nodes |
 
 ---

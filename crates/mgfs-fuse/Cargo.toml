@@ -1,6 +1,7 @@
 [package]
 name = "mgfs-fuse"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 
 [dependencies]
+mgfs-core = { path = "../mgfs-core" }

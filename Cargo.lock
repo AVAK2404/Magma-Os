@@ -17,6 +17,9 @@ version = "0.1.0"
 [[package]]
 name = "magma-shell"
 version = "0.1.0"
+dependencies = [
+ "magma-core",
+]
 
 [[package]]
 name = "magma-sys"
@@ -29,6 +32,9 @@ version = "0.1.0"
 [[package]]
 name = "mgfs-cli"
 version = "0.1.0"
+dependencies = [
+ "mgfs-core",
+]
 
 [[package]]
 name = "mgfs-core"
@@ -37,3 +43,6 @@ version = "0.1.0"
 [[package]]
 name = "mgfs-fuse"
 version = "0.1.0"
+dependencies = [
+ "mgfs-core",
+]
