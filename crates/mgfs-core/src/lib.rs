@@ -8,6 +8,8 @@ pub mod block_device;
 pub mod checksum;
 pub mod codec;
 pub mod error;
+pub mod extent;
+pub mod inode;
 pub mod superblock;
 
 #[cfg(any(test, feature = "test-util"))]
