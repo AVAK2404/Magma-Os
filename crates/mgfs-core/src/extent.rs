@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn test_extent_validate_logical_range_overflow() {
-        let ext = Extent {
+         let ext = Extent {
             logical_block: u32::MAX - 1,
             block_count: 10,
             phys_block: 100,

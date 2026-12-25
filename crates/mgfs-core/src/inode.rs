@@ -370,7 +370,7 @@ mod tests {
             checksum: 0,
         };
 
-        let mut encoded = inode.encode().unwrap();
+        let encoded = inode.encode().unwrap();
         // Encode writes the CRC into 0x7C but takes &self, so reflect it back
         // into the struct before the round-trip comparison.
         inode.checksum = crc32c(&encoded[..0x7C]);

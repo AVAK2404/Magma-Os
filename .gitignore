@@ -1,0 +1,12 @@
+.gitignore
+/target
+*.img
+*.iso
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+AGENTS.md
+CLAUDE.md
+/graphify-out
+tests/

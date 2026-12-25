@@ -1,7 +1,11 @@
 [package]
 name = "mgfs-core"
 version = "0.1.0"
-edition.workspace = true
+edition = "2021"
+
+[[bin]]
+name = "generate_fixtures"
+path = "tests/generate_fixtures.rs"
 
 [features]
 default = []

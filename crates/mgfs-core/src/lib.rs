@@ -7,10 +7,12 @@ pub mod bitmap;
 pub mod block_device;
 pub mod checksum;
 pub mod codec;
+pub mod dir;
 pub mod error;
 pub mod extent;
 pub mod inode;
 pub mod superblock;
+pub mod wal;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod crash_device;
