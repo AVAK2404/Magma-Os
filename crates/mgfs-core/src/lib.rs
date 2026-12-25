@@ -3,10 +3,12 @@
 pub const BLOCK_SIZE: usize = 4096;
 pub const BLOCK_SIZE_U64: u64 = 4096;
 
-pub mod codec;
-pub mod checksum;
-pub mod error;
+pub mod bitmap;
 pub mod block_device;
+pub mod checksum;
+pub mod codec;
+pub mod error;
+pub mod superblock;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod crash_device;
