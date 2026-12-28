@@ -411,6 +411,50 @@ impl PartialEq for Superblock {
 
 impl Eq for Superblock {}
 
+/// Geometry for a volume of exactly `total_blocks` blocks (MGFS_SPEC.md §4, §17).
+pub fn geometry_for_size(
+    total_blocks: u64,
+    journal_blocks: u64,
+    inodes: u64,
+    uuid: [u8; 16],
+) -> Result<Superblock> {
+    // v1 has a single inode bitmap block.
+    if journal_blocks < MIN_JOURNAL_BLOCKS || !(32..=BITS_PER_BITMAP_BLOCK).contains(&inodes) {
+        return Err(MgfsError::InvalidInput);
+    }
+    let inode_table_blocks = inodes.div_ceil(32);
+    let block_bitmap_blocks = total_blocks.div_ceil(BITS_PER_BITMAP_BLOCK);
+    let block_bitmap_start = 2u64
+        .checked_add(journal_blocks)
+        .ok_or(MgfsError::InvalidInput)?;
+    let inode_bitmap_start = block_bitmap_start
+        .checked_add(block_bitmap_blocks)
+        .ok_or(MgfsError::InvalidInput)?;
+    let inode_table_start = inode_bitmap_start
+        .checked_add(1)
+        .ok_or(MgfsError::InvalidInput)?;
+    let data_start = inode_table_start
+        .checked_add(inode_table_blocks)
+        .ok_or(MgfsError::InvalidInput)?;
+    let data_blocks = match total_blocks.checked_sub(data_start) {
+        Some(n) if n > 0 => n,
+        _ => return Err(MgfsError::InvalidInput),
+    };
+
+    let mut sb = format_superblock(data_blocks, inode_table_blocks, uuid);
+    sb.total_blocks = total_blocks;
+    sb.journal_blocks = journal_blocks;
+    sb.block_bitmap_start = block_bitmap_start;
+    sb.block_bitmap_blocks = block_bitmap_blocks;
+    sb.inode_bitmap_start = inode_bitmap_start;
+    sb.inode_bitmap_blocks = 1;
+    sb.inode_table_start = inode_table_start;
+    sb.data_start = data_start;
+    sb.free_inodes -= 1; // root inode
+    sb.validate(total_blocks)?;
+    Ok(sb)
+}
+
 /// Create a formatted superblock for a new filesystem.
 ///
 /// Layout is packed contiguously per §4: SB0, SB1, journal, block bitmap, inode bitmap,
@@ -839,5 +883,21 @@ mod tests {
         let mut actual_block = [0u8; BLOCK_SIZE];
         dev.read_block(1, &mut actual_block).unwrap();
         assert_eq!(actual_block, expected_block);
+    }
+
+    #[test]
+    fn geometry_for_exact_volume_size() {
+        let sb = geometry_for_size(16384, 1024, 4096, [1; 16]).unwrap();
+        assert_eq!(sb.total_blocks, 16384);
+        assert_eq!(sb.data_start, 2 + 1024 + 1 + 1 + 128);
+        assert_eq!(sb.data_start + sb.data_blocks, 16384);
+        assert_eq!((sb.free_blocks, sb.free_inodes), (sb.data_blocks, 4095));
+
+        assert!(geometry_for_size(518, 512, 32, [1; 16]).is_ok());
+        assert!(geometry_for_size(517, 512, 32, [1; 16]).is_err());
+        assert!(geometry_for_size(16384, 511, 32, [1; 16]).is_err());
+        assert!(geometry_for_size(16384, 1024, 31, [1; 16]).is_err());
+        assert!(geometry_for_size(16384, 1024, 32769, [1; 16]).is_err());
+        assert!(geometry_for_size(16384, u64::MAX, 32, [1; 16]).is_err());
     }
 }
