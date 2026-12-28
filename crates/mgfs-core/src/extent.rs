@@ -449,12 +449,13 @@ pub fn plan_insert_extent(existing: &[Extent], ext: Extent) -> Result<Vec<Extent
                     if let Ok(m) = Extent::coalesce(prev, &ext) {
                         merged.last_mut().unwrap().clone_from(&m);
                         inserted = true;
-                        continue;
                     }
                 }
             }
-            merged.push(ext);
-            inserted = true;
+            if !inserted {
+                merged.push(ext);
+                inserted = true;
+            }
         }
         if inserted {
             if let Some(prev) = merged.last() {
@@ -524,6 +525,7 @@ pub fn plan_chunked_truncate(extents: &[Extent], new_size: u64) -> Result<Vec<Ex
         }
     }
     plan.sort_by_key(|e| e.logical_block);
+    plan.reverse();
     Ok(plan)
 }
 
@@ -622,8 +624,8 @@ impl ExtentMutation {
             let next = self.inline_extents[pos];
             if ext.can_coalesce_with(&next) {
                 if let Ok(merged) = Extent::coalesce(&ext, &next) {
-                    // Replace both extents at pos-1..pos+1 with the merged extent
-                    self.inline_extents[pos - 1] = merged;
+                    // Replace both extents at pos..pos+1 with the merged extent
+                    self.inline_extents[pos] = merged;
                     for i in pos..self.inline_count as usize - 1 {
                         self.inline_extents[i] = self.inline_extents[i + 1];
                     }

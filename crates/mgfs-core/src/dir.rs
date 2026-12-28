@@ -96,13 +96,13 @@ impl DirRecord {
     }
 }
 
-pub fn mode_to_file_type(mode: u32) -> u8 {
-    match mode & 0o170000 {
+pub fn mode_to_file_type(mode: u32) -> Result<u8> {
+    Ok(match mode & 0o170000 {
         0o100000 => FT_REG,
         0o040000 => FT_DIR,
         0o120000 => FT_SYMLINK,
-        _ => FT_REG,
-    }
+        _ => return Err(MgfsError::InvalidInput),
+    })
 }
 
 pub fn init_empty_dir_block(buf: &mut [u8; BLOCK_SIZE]) {
@@ -138,8 +138,23 @@ pub fn insert_in_block(buf: &mut [u8; BLOCK_SIZE], ino: u64, name: &[u8], file_t
         return Err(MgfsError::InvalidInput);
     }
 
-    let actual_len = (DIR_REC_HEADER + name.len() + 3) & !3;
+    // Check for duplicate name within the same directory
     let mut offset = 0;
+    while offset < BLOCK_SIZE {
+        let rec = DirRecord::decode(buf, offset)?;
+        if rec.ino != 0 && rec.name_len as usize == name.len() {
+            if &rec.name[..rec.name_len as usize] == name {
+                return Err(MgfsError::AlreadyExists);
+            }
+        }
+        if rec.rec_len == 0 {
+            break;
+        }
+        offset += rec.rec_len as usize;
+    }
+
+    let actual_len = (DIR_REC_HEADER + name.len() + 3) & !3;
+    offset = 0;
     while offset < BLOCK_SIZE {
         let rec = DirRecord::decode(buf, offset)?;
         if rec.ino == 0 && rec.rec_len as usize >= actual_len {
@@ -189,7 +204,7 @@ pub fn delete_in_block(buf: &mut [u8; BLOCK_SIZE], name: &[u8]) -> Result<()> {
                 // Coalesce with preceding deleted record
                 if offset >= MIN_DELETED_REC_LEN {
                     let prev_rec = DirRecord::decode(buf, offset - MIN_DELETED_REC_LEN)?;
-                    if prev_rec.ino == 0 && prev_rec.rec_len == 0 {
+                    if prev_rec.ino == 0 {
                         // Previous record is deleted, extend it
                         let new_rec_len = prev_rec.rec_len + rec.rec_len;
                         buf[offset - MIN_DELETED_REC_LEN + 8..offset - MIN_DELETED_REC_LEN + 10].copy_from_slice(&new_rec_len.to_le_bytes());
@@ -216,7 +231,7 @@ pub fn delete_in_block(buf: &mut [u8; BLOCK_SIZE], name: &[u8]) -> Result<()> {
 }
 
 pub fn readdir(buf: &[u8; BLOCK_SIZE], cookie: u64) -> Result<Vec<(u64, u8, Vec<u8>)>> {
-    // cookie 0 -> ., cookie 1 -> .., cookie 2+ -> disk entries starting from offset
+    // cookie 0 -> ., cookie 1 -> .., cookie 2+ -> disk entries at offset cookie-2
     let mut result = Vec::new();
     if cookie == 0 {
         result.push((1, FT_DIR, b".".to_vec()));
@@ -228,6 +243,11 @@ pub fn readdir(buf: &[u8; BLOCK_SIZE], cookie: u64) -> Result<Vec<(u64, u8, Vec<
     }
     let entry_offset = (cookie - 2) as usize;
     if entry_offset >= BLOCK_SIZE {
+        return Ok(result);
+    }
+    // Validate entry_offset is properly aligned and points to valid data
+    // Records are 4-byte aligned, so offset must be multiple of 4
+    if entry_offset % 4 != 0 {
         return Ok(result);
     }
     let mut offset = entry_offset;
@@ -251,7 +271,14 @@ pub fn validate_block(buf: &[u8; BLOCK_SIZE], inode_count: u64) -> Result<()> {
     let mut total_len = 0usize;
     while offset < BLOCK_SIZE {
         let rec = DirRecord::decode(buf, offset)?;
+        // Check rec_len bounds
         if rec.rec_len == 0 {
+            // A zero rec_len marks the end of records; remaining bytes must be all zero
+            for b in &buf[offset..BLOCK_SIZE] {
+                if *b != 0 {
+                    return Err(MgfsError::Corrupt);
+                }
+            }
             break;
         }
         if rec.rec_len as usize % 4 != 0 {
@@ -267,7 +294,7 @@ pub fn validate_block(buf: &[u8; BLOCK_SIZE], inode_count: u64) -> Result<()> {
             }
         }
         if rec.ino != 0 {
-            // Validate ino
+            // Validate ino bounds
             if rec.ino > inode_count {
                 return Err(MgfsError::Corrupt);
             }
@@ -416,6 +443,10 @@ mod tests {
         let mut buf = [0u8; BLOCK_SIZE];
         init_empty_dir_block(&mut buf);
         insert_in_block(&mut buf, 42, b"test", FT_REG).unwrap();
-        // Cannot insert same name twice (different ino) - but can reuse same name after delete
+        // Cannot insert same name twice with different ino
+        assert!(insert_in_block(&mut buf, 100, b"test", FT_REG).is_err());
+        // Can reuse same name after delete
+        delete_in_block(&mut buf, b"test").unwrap();
+        assert!(insert_in_block(&mut buf, 200, b"test", FT_REG).is_ok());
     }
 }

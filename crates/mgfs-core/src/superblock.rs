@@ -526,8 +526,13 @@ pub fn load_and_select_superblock<D: BlockDevice>(dev: &D) -> Result<SuperblockS
     dev.read_block(0, &mut primary_block)?;
     dev.read_block(1, &mut backup_block)?;
 
-    let primary_result = Superblock::decode(&primary_block);
-    let backup_result = Superblock::decode(&backup_block);
+    let device_blocks = dev.block_count();
+    let primary_result = Superblock::decode(&primary_block).and_then(|p| {
+        p.validate(device_blocks).map(|_| p)
+    });
+    let backup_result = Superblock::decode(&backup_block).and_then(|b| {
+        b.validate(device_blocks).map(|_| b)
+    });
 
     match (primary_result, backup_result) {
         (Ok(p), Ok(b)) => {

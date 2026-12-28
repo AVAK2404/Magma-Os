@@ -230,7 +230,7 @@ impl Inode {
         }
         let index = ino - 1;
         let block = inode_table_start + (index / INODES_PER_BLOCK as u64);
-        let offset = (index * INODE_SIZE as u64) as usize;
+        let offset = ((index % INODES_PER_BLOCK as u64) * INODE_SIZE as u64) as usize;
         Ok((block, offset))
     }
 
@@ -603,7 +603,7 @@ mod tests {
     fn test_inode_location_last_inode() {
         let (block, offset) = Inode::inode_location(0, 100, 100).unwrap();
         assert_eq!(block, 3); // 99 / 32 = 3
-        assert_eq!(offset, 99 * 128);
+        assert_eq!(offset, 3 * 128);
     }
 
     // next_generation wrap tests

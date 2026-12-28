@@ -216,6 +216,7 @@ pub struct CommittedTx {
     pub block_count: u32,
     pub journal_tail: u64,
     pub payloads: Vec<[u8; BLOCK_SIZE]>,
+    pub target_blocks: Vec<u64>,
 }
 
 /// Scan for next committed transaction at journal_tail.
@@ -288,6 +289,9 @@ pub fn scan_next_committed_tx<D: BlockDevice>(
         return Ok(None);
     }
 
+    // Extract target_blocks for replay
+    let target_blocks: Vec<u64> = tx_begin.target_blocks[..block_count].to_vec();
+
     // Calculate new journal_tail
     let new_journal_tail = (journal_tail + 1 + block_count as u64 + 1) % journal_blocks;
 
@@ -296,14 +300,16 @@ pub fn scan_next_committed_tx<D: BlockDevice>(
         block_count: tx_begin.block_count,
         journal_tail: new_journal_tail,
         payloads,
+        target_blocks,
     }))
 }
 
 /// Replay a committed transaction by writing payloads and syncing.
+/// Writes each payload to its target block as specified in the transaction begin record.
 pub fn replay_tx<D: BlockDevice>(dev: &D, tx: &CommittedTx) -> Result<()> {
     for (i, payload) in tx.payloads.iter().enumerate() {
-        let target_block = tx.seq as u64; // Simplified: use seq as placeholder
-        dev.write_block(target_block + i as u64, payload)?;
+        let target_block = tx.target_blocks[i];
+        dev.write_block(target_block, payload)?;
     }
     dev.sync()?;
     Ok(())
