@@ -7,6 +7,9 @@ use crate::block_device::{BlockDevice, BLOCK_SIZE};
 use crate::checksum::crc32c;
 use crate::codec::{read_u32_le, read_u64_le, write_u32_le, write_u64_le};
 use crate::error::{MgfsError, Result};
+use crate::superblock::{
+    load_and_select_superblock, repair_superblock_mirror, write_superblock_mirror, Superblock,
+};
 
 pub const MGTB_MAGIC: [u8; 4] = *b"MGTB";
 pub const MGTC_MAGIC: [u8; 4] = *b"MGTC";
@@ -335,6 +338,75 @@ pub fn replay_tx<D: BlockDevice>(dev: &D, tx: &CommittedTx) -> Result<()> {
     Ok(())
 }
 
+/// Commit one transaction with the six barriers of MGFS_SPEC.md §12.3.
+///
+/// The caller must have written the file data already, and must treat any error as
+/// terminal (read-only until remount and `recover`). `sb` changes only on success.
+pub fn commit_tx<D: BlockDevice>(
+    dev: &D,
+    sb: &mut Superblock,
+    blocks: &[(u64, [u8; BLOCK_SIZE])],
+) -> Result<()> {
+    let n = blocks.len() as u64;
+    if n + 2 >= sb.journal_blocks || sb.journal_tail >= sb.journal_blocks {
+        return Err(MgfsError::InvalidInput);
+    }
+    let seq = sb
+        .journal_seq
+        .checked_add(1)
+        .ok_or(MgfsError::ArithmeticOverflow)?;
+    let targets: Vec<u64> = blocks.iter().map(|b| b.0).collect();
+    let begin = TxBegin::new(seq, &targets)?;
+    begin.validate_target_blocks(sb.total_blocks, sb.journal_start, sb.journal_blocks)?;
+    let payloads: Vec<&[u8; BLOCK_SIZE]> = blocks.iter().map(|b| &b.1).collect();
+    let commit = TxCommit::new(n as u32, seq, compute_payload_crc(&begin, &payloads));
+    let (start, len, tail) = (sb.journal_start, sb.journal_blocks, sb.journal_tail);
+    let slot = |i: u64| start + (tail + i) % len;
+
+    dev.sync()?; // 1: file data
+    dev.write_block(slot(0), &begin.encode())?;
+    for (i, payload) in payloads.iter().enumerate() {
+        dev.write_block(slot(1 + i as u64), payload)?;
+    }
+    dev.sync()?; // 2: begin + payload
+    dev.write_block(slot(1 + n), &commit.encode())?;
+    dev.sync()?; // 3: committed
+    for (target, payload) in blocks {
+        dev.write_block(*target, payload)?;
+    }
+    dev.sync()?; // 4: checkpoint
+
+    let mut next = *sb;
+    next.journal_seq = seq;
+    next.journal_tail = (tail + n + 2) % len;
+    write_superblock_mirror(dev, &mut next)?; // 5 and 6
+    *sb = next;
+    Ok(())
+}
+
+/// Mount-time recovery: replay a committed transaction and repair the superblock mirrors.
+pub fn recover<D: BlockDevice>(dev: &D) -> Result<Superblock> {
+    let status = load_and_select_superblock(dev)?;
+    let mut sb = status.superblock;
+    let tx = scan_next_committed_tx(
+        dev,
+        sb.journal_start,
+        sb.journal_blocks,
+        sb.journal_tail,
+        sb.journal_seq,
+        sb.total_blocks,
+    )?;
+    if let Some(tx) = tx {
+        replay_tx(dev, &tx)?;
+        sb.journal_seq = tx.seq;
+        sb.journal_tail = tx.journal_tail;
+        write_superblock_mirror(dev, &mut sb)?;
+    } else if let Some(mirror) = status.mirror_to_repair {
+        repair_superblock_mirror(dev, &sb, mirror)?;
+    }
+    Ok(sb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +490,66 @@ mod tests {
         }
         let dev = crate::block_device::MemBlockDevice::new(2000).unwrap();
         assert!(scan_next_committed_tx(&dev, 2, 512, 512, 0, 2000).is_err());
+    }
+
+    /// Cut power after every possible I/O, then check both targets are old or both new.
+    #[test]
+    fn commit_survives_power_cut_at_every_step() {
+        use crate::crash_device::CrashTestBlockDevice;
+        use crate::superblock::format_superblock;
+
+        for cut in 0.. {
+            let mut sb = format_superblock(1024, 4, [1; 16]);
+            let dev = CrashTestBlockDevice::new(sb.total_blocks);
+            write_superblock_mirror(&dev, &mut sb).unwrap();
+            let (a, b) = (sb.data_start, sb.data_start + 1);
+            let tx = [(a, [0xAA; BLOCK_SIZE]), (b, [0xBB; BLOCK_SIZE])];
+
+            dev.trigger_power_cut_after(cut);
+            let done = commit_tx(&dev, &mut sb, &tx).is_ok();
+
+            // Unsynced writes: all lost, all kept, or any single one kept.
+            let mut images = vec![
+                dev.snapshot_durable().unwrap(),
+                dev.snapshot(&(0..8).map(|i| (i, 0xFF)).collect::<Vec<_>>()).unwrap(),
+            ];
+            images.extend((0..8).map(|i| dev.snapshot(&[(i, 0xFF)]).unwrap()));
+
+            for image in images {
+                let after = recover(&image).unwrap();
+                let mut x = [0u8; BLOCK_SIZE];
+                let mut y = [0u8; BLOCK_SIZE];
+                image.read_block(a, &mut x).unwrap();
+                image.read_block(b, &mut y).unwrap();
+                let new = x == tx[0].1 && y == tx[1].1;
+                let old = x == [0; BLOCK_SIZE] && y == [0; BLOCK_SIZE];
+                assert!(new || (old && !done), "cut {cut}");
+                assert_eq!(after.journal_seq, new as u64, "cut {cut}");
+                let mirrors = load_and_select_superblock(&image).unwrap();
+                assert_eq!(mirrors.mirror_to_repair, None, "cut {cut}");
+            }
+            if done {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn commit_wraps_ring_and_rejects_bad_targets() {
+        use crate::superblock::format_superblock;
+
+        let mut sb = format_superblock(1024, 4, [1; 16]);
+        let dev = crate::block_device::MemBlockDevice::new(sb.total_blocks).unwrap();
+        write_superblock_mirror(&dev, &mut sb).unwrap();
+        let target = sb.data_start;
+        for i in 0..400u32 {
+            commit_tx(&dev, &mut sb, &[(target, [i as u8; BLOCK_SIZE])]).unwrap();
+        }
+        assert_eq!(recover(&dev).unwrap().journal_seq, 400);
+        for bad in [0, sb.journal_start, sb.total_blocks] {
+            assert!(commit_tx(&dev, &mut sb, &[(bad, [0; BLOCK_SIZE])]).is_err());
+        }
+        assert!(commit_tx(&dev, &mut sb, &[]).is_err());
+        assert_eq!(sb.journal_seq, 400);
     }
 }
