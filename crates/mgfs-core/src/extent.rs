@@ -428,71 +428,26 @@ pub fn zero_tail_from_eof<D: crate::block_device::BlockDevice>(
     device.write_block(block, &buf)
 }
 
-/// §8.3: pure planning helper that inserts `ext` into a sorted, non-overlapping
-/// `existing` sequence, coalescing when adjacent and physically contiguous.
-/// Returns the merged sequence, or `FileTooBig` when it would exceed
-/// `MAX_EXTENTS_PER_FILE` (1,020). No device access, no deferred frees.
 pub fn plan_insert_extent(existing: &[Extent], ext: Extent) -> Result<Vec<Extent>> {
-    if existing.iter().any(|e| e.block_count == 0) {
-        return Err(MgfsError::Corrupt);
-    }
-    if ext.block_count == 0 || ext.logical_block as u64 + ext.block_count as u64 > u32::MAX as u64 {
-        return Err(MgfsError::Corrupt);
-    }
-    let mut merged: Vec<Extent> = Vec::with_capacity(existing.len() + 1);
-    let mut inserted = false;
-    for e in existing {
-        if !inserted && ext.logical_block as u64 <= e.logical_block as u64 {
-            // Try coalescing `ext` with the last merged extent first.
-            if let Some(prev) = merged.last() {
-                if prev.can_coalesce_with(&ext) {
-                    if let Ok(m) = Extent::coalesce(prev, &ext) {
-                        merged.last_mut().unwrap().clone_from(&m);
-                        inserted = true;
-                    }
-                }
-            }
-            if !inserted {
-                merged.push(ext);
-                inserted = true;
-            }
-        }
-        if inserted {
-            if let Some(prev) = merged.last() {
-                if prev.can_coalesce_with(e) {
-                    if let Ok(m) = Extent::coalesce(prev, e) {
-                        merged.last_mut().unwrap().clone_from(&m);
-                        continue;
-                    }
-                }
-            }
-        }
-        merged.push(e.clone());
-    }
-    if !inserted {
-        if let Some(prev) = merged.last() {
-            if prev.can_coalesce_with(&ext) {
-                if let Ok(m) = Extent::coalesce(prev, &ext) {
-                    merged.last_mut().unwrap().clone_from(&m);
-                    return Ok(merged);
-                }
-            }
-        }
-        merged.push(ext);
-    }
-    let mut prev_end: Option<u64> = None;
-    for e in &merged {
-        let start = e.logical_block as u64;
-        let end = start + e.block_count as u64;
-        if end > u32::MAX as u64 {
+    let mut all = existing.to_vec();
+    let pos = all.partition_point(|e| e.logical_block <= ext.logical_block);
+    all.insert(pos, ext);
+
+    let mut merged: Vec<Extent> = Vec::with_capacity(all.len());
+    for e in all {
+        if e.block_count == 0 || e.logical_block as u64 + e.block_count as u64 > u32::MAX as u64 {
             return Err(MgfsError::Corrupt);
         }
-        if let Some(p) = prev_end {
-            if p > start {
+        if let Some(prev) = merged.last_mut() {
+            if prev.logical_block as u64 + prev.block_count as u64 > e.logical_block as u64 {
                 return Err(MgfsError::Corrupt);
             }
+            if e.can_coalesce_with(prev) {
+                *prev = Extent::coalesce(prev, &e)?;
+                continue;
+            }
         }
-        prev_end = Some(end);
+        merged.push(e);
     }
     if merged.len() > MAX_EXTENTS_PER_FILE {
         return Err(MgfsError::FileTooBig);
@@ -593,48 +548,14 @@ impl ExtentMutation {
         Ok(())
     }
 
-    /// Insert `ext` into this mutation's extent sequence at the position that
-    /// keeps strictly ascending `logical_block` order, coalescing when adjacent
-    /// and physically contiguous. Returns the new count.
     pub fn insert_extent_sorted(&mut self, ext: Extent) -> Result<u8> {
-        if self.inline_count as usize >= INLINE_EXTENT_MAX {
+        let merged = plan_insert_extent(&self.inline_extents[..self.inline_count as usize], ext)?;
+        if merged.len() > INLINE_EXTENT_MAX {
             return Err(MgfsError::FileTooBig);
         }
-        let logical_end = ext.logical_block as u64 + ext.block_count as u64;
-        if logical_end > u32::MAX as u64 {
-            return Err(MgfsError::Corrupt);
-        }
-        let pos = self
-            .inline_extents[..self.inline_count as usize]
-            .iter()
-            .position(|e| e.logical_block > ext.logical_block)
-            .unwrap_or(self.inline_count as usize);
-        // Try coalescing with the extent before the insertion point
-        if pos > 0 {
-            let prev = self.inline_extents[pos - 1];
-            if prev.can_coalesce_with(&ext) {
-                if let Ok(merged) = Extent::coalesce(&prev, &ext) {
-                    self.inline_extents[pos - 1] = merged;
-                    return Ok(self.inline_count);
-                }
-            }
-        }
-        // Try coalescing with the extent after the insertion point
-        if pos < self.inline_count as usize {
-            let next = self.inline_extents[pos];
-            if ext.can_coalesce_with(&next) {
-                if let Ok(merged) = Extent::coalesce(&ext, &next) {
-                    // Replace both extents at pos..pos+1 with the merged extent
-                    self.inline_extents[pos] = merged;
-                    for i in pos..self.inline_count as usize - 1 {
-                        self.inline_extents[i] = self.inline_extents[i + 1];
-                    }
-                    self.inline_count -= 1;
-                    return Ok(self.inline_count);
-                }
-            }
-        }
-        self.insert_extent(ext, pos)?;
+        self.inline_extents = Self::new().inline_extents;
+        self.inline_extents[..merged.len()].copy_from_slice(&merged);
+        self.inline_count = merged.len() as u8;
         Ok(self.inline_count)
     }
 
@@ -967,5 +888,40 @@ mod tests {
         assert_eq!(INLINE_EXTENT_MAX, 4);
         assert_eq!(MAX_TX_PAYLOAD_BLOCKS, 509);
         assert_eq!(MAX_LOGICAL_END, u32::MAX as u64);
+    }
+
+    #[test]
+    fn merge_and_overlap_rules() {
+        let x = |logical_block, block_count, phys_block| Extent { logical_block, block_count, phys_block };
+
+        // Sequential appends stay as one extent.
+        let mut m = ExtentMutation::new();
+        for i in 0..10 {
+            assert_eq!(m.insert_extent_sorted(x(i, 1, 100 + i as u64)).unwrap(), 1);
+        }
+        assert_eq!(m.inline_extents[0], x(0, 10, 100));
+
+        // Filling a gap merges both neighbours.
+        let v = plan_insert_extent(&[x(0, 2, 100), x(4, 2, 104)], x(2, 2, 102)).unwrap();
+        assert_eq!(v, vec![x(0, 6, 100)]);
+
+        // Logically adjacent but physically apart: no merge.
+        assert_eq!(plan_insert_extent(&[x(0, 2, 100)], x(2, 2, 500)).unwrap().len(), 2);
+
+        // Overlaps on either side are rejected.
+        let base = [x(0, 2, 100), x(5, 2, 200)];
+        for bad in [x(1, 1, 300), x(4, 2, 300), x(2, 4, 102), x(5, 1, 300)] {
+            assert!(plan_insert_extent(&base, bad).is_err());
+        }
+
+        // Full inline list: a mergeable insert succeeds, a fifth extent fails unchanged.
+        let mut m = ExtentMutation::new();
+        for i in 0..4u32 {
+            m.insert_extent_sorted(x(i * 10, 1, 100 + i as u64 * 10)).unwrap();
+        }
+        assert_eq!(m.insert_extent_sorted(x(31, 1, 131)).unwrap(), 4);
+        let before = m.clone();
+        assert!(matches!(m.insert_extent_sorted(x(50, 1, 900)), Err(MgfsError::FileTooBig)));
+        assert_eq!(m, before);
     }
 }
