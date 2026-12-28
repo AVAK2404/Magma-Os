@@ -152,67 +152,77 @@ impl Default for BitmapBlock {
     }
 }
 
-/// Status result for superblock mirror loading
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MirrorRepairStatus {
-    Valid,
-    NeedsRepair(usize),
-}
-
-/// Block allocator managing bitmap-based free block tracking
+/// Block allocator. Bit index == physical block number, across all bitmap blocks.
 pub struct BlockAllocator {
     total_blocks: u64,
     data_start: u64,
-    block_bitmap_start: u64,
     block_bitmap_blocks: u64,
     reserved_blocks: std::collections::HashSet<u64>,
     pending_free: std::collections::HashSet<u64>,
+    dirty: std::collections::BTreeSet<usize>,
+}
+
+fn bit_set(bitmaps: &[BitmapBlock], bit: u64) -> bool {
+    bitmaps[(bit / BITS_PER_BLOCK) as usize].is_allocated(bit % BITS_PER_BLOCK)
 }
 
 impl BlockAllocator {
-    /// Create a new block allocator
-    pub fn new(
-        total_blocks: u64,
-        data_start: u64,
-        block_bitmap_start: u64,
-        block_bitmap_blocks: u64,
-    ) -> Self {
+    pub fn new(total_blocks: u64, data_start: u64, block_bitmap_blocks: u64) -> Self {
         Self {
             total_blocks,
             data_start,
-            block_bitmap_start,
             block_bitmap_blocks,
-            reserved_blocks: std::collections::HashSet::new(),
-            pending_free: std::collections::HashSet::new(),
+            reserved_blocks: Default::default(),
+            pending_free: Default::default(),
+            dirty: Default::default(),
         }
     }
 
-    /// Validate min/max bounds
-    fn validate_min_max(&self, min_blocks: u64, max_blocks: u64) -> Result<()> {
-        if min_blocks == 0 || min_blocks > max_blocks {
+    fn check_coverage(&self, bitmaps: &[BitmapBlock]) -> Result<()> {
+        let len = bitmaps.len() as u64;
+        if len < self.block_bitmap_blocks || self.total_blocks > len.saturating_mul(BITS_PER_BLOCK) {
             return Err(MgfsError::InvalidInput);
         }
         Ok(())
     }
 
-    /// Internal: check if block is pending free (cannot be reallocated)
-    fn is_pending_free(&self, phys_block: u64) -> bool {
-        self.pending_free.contains(&phys_block)
+    /// End of `start..start + len`, if it lies inside the data region.
+    fn data_range_end(&self, start: u64, len: u64) -> Result<u64> {
+        match start.checked_add(len) {
+            Some(end) if len > 0 && start >= self.data_start && end <= self.total_blocks => Ok(end),
+            _ => Err(MgfsError::InvalidInput),
+        }
     }
 
-    /// Internal: check if block is reserved
-    fn is_reserved(&self, phys_block: u64) -> bool {
-        self.reserved_blocks.contains(&phys_block)
+    fn is_free(&self, bit: u64, bitmaps: &[BitmapBlock]) -> bool {
+        !bit_set(bitmaps, bit)
+            && !self.reserved_blocks.contains(&bit)
+            && !self.pending_free.contains(&bit)
     }
 
-    /// Allocate a run of blocks.
-    ///
-    /// Physical coordinates everywhere: bit index == physical block number.
-    /// Never subtracts data_start from bit index.
-    ///
-    /// Enforces reserved_blocks and pending_free across ALL candidate bits.
-    /// Falls through to full scan if hint fails/overflows.
-    /// Uses checked integer conversions.
+    /// First run of `len` free blocks starting at or after `from`.
+    fn find_run(&self, from: u64, len: u64, bitmaps: &[BitmapBlock]) -> Option<u64> {
+        let mut run = 0;
+        for bit in from..self.total_blocks {
+            run = if self.is_free(bit, bitmaps) { run + 1 } else { 0 };
+            if run == len {
+                return Some(bit + 1 - len);
+            }
+        }
+        None
+    }
+
+    fn set_bit(&mut self, bit: u64, used: bool, bitmaps: &mut [BitmapBlock]) {
+        let idx = (bit / BITS_PER_BLOCK) as usize;
+        if used {
+            bitmaps[idx].set_allocated(bit % BITS_PER_BLOCK);
+        } else {
+            bitmaps[idx].clear_allocated(bit % BITS_PER_BLOCK);
+        }
+        self.dirty.insert(idx);
+    }
+
+    /// Allocate exactly `min_blocks` contiguous blocks, preferring `hint_phys`.
     pub fn alloc_run(
         &mut self,
         min_blocks: u64,
@@ -220,266 +230,66 @@ impl BlockAllocator {
         hint_phys: u64,
         bitmaps: &mut [BitmapBlock],
     ) -> Result<u64> {
-        self.validate_min_max(min_blocks, max_blocks)?;
+        if min_blocks == 0 || min_blocks > max_blocks {
+            return Err(MgfsError::InvalidInput);
+        }
+        self.check_coverage(bitmaps)?;
 
-        let min_blocks_u32 = min_blocks as u32;
-
-        // Maximum valid bit index: total_blocks - 1 (since bit index = physical block number)
-        let global_max_bit = if self.total_blocks > 0 {
-            self.total_blocks.saturating_sub(1)
+        let hinted = if hint_phys >= self.data_start && hint_phys < self.total_blocks {
+            self.find_run(hint_phys, min_blocks, bitmaps)
         } else {
-            0
+            None
         };
+        let start = hinted
+            .or_else(|| self.find_run(self.data_start, min_blocks, bitmaps))
+            .ok_or(MgfsError::NoSpace)?;
 
-        // Hint outside valid range -> fail immediately (do not fall through to full scan)
-        if hint_phys > global_max_bit {
-            return Err(MgfsError::NoSpace);
+        for bit in start..start + min_blocks {
+            self.set_bit(bit, true, bitmaps);
         }
-
-        // 1. Try hint first: search from hint_phys across all bitmap blocks
-        //    without the old "hint_phys < data_start + max_blocks" cap.
-        //    We check ALL physical blocks but enforce reserved_blocks and pending_free.
-        if hint_phys <= global_max_bit {
-            let hint_offset = hint_phys; // bit index == physical block number
-            if let Some((run_bits, _run_len)) = bitmaps[0].find_free_run(hint_offset, min_blocks_u32.into()) {
-                // Bounds check: ensure run stays within valid range [0, total_blocks)
-                let run_end = run_bits.saturating_add(min_blocks_u32.into());
-                if run_end > global_max_bit.saturating_add(1) {
-                    // Hint pointed outside valid range, fall through to full scan
-                } else {
-                    // Check that none of the bits in the run are reserved or pending_free
-                    let mut all_ok = true;
-                    for i in 0u64..min_blocks {
-                        let bit = run_bits.saturating_add(i);
-                        let phys_block = bit; // physical block number = bit index
-
-                        // Check if within valid range
-                        if phys_block >= self.total_blocks {
-                            all_ok = false;
-                            break;
-                        }
-
-                        // Check reserved
-                        if self.reserved_blocks.contains(&phys_block) {
-                            all_ok = false;
-                            break;
-                        }
-
-                        // Check pending_free
-                        if self.pending_free.contains(&phys_block) {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-
-                    if all_ok {
-                        // Set bits as allocated in all affected bitmap blocks
-                        for i in 0u64..min_blocks {
-                            let bit = run_bits.saturating_add(i as u64);
-                            // Determine which bitmap block this bit belongs to
-                            let block_idx = (bit / BITS_PER_BLOCK) as usize;
-                            let bit_in_block = bit % BITS_PER_BLOCK;
-                            if block_idx < bitmaps.len() {
-                                bitmaps[block_idx].set_allocated(bit_in_block);
-                            }
-                        }
-                        self.mark_dirty(0);
-                        return Ok(run_bits); // return physical block number = bit
-                    }
-                }
-            }
-        }
-
-        // 2. Full scan: find first contiguous run of min_blocks free bits,
-        //    skipping reserved and pending_free blocks, across ALL valid bits.
-        let mut candidate_start: Option<u64> = None;
-
-        // Scan from bit 0 to global_max_bit - min_blocks + 1
-        let scan_end = if global_max_bit >= min_blocks {
-            global_max_bit.saturating_sub(min_blocks) + 1
-        } else {
-            0
-        };
-
-        for i in 0..=scan_end.min(32767) {
-            // Check if this bit and the next (min_blocks - 1) bits are free,
-            // and not reserved/pending_free
-            let mut all_free = true;
-
-            for j in 0..min_blocks {
-                let bit = i.saturating_add(j);
-                if bit >= 32768 || bit > global_max_bit {
-                    all_free = false;
-                    break;
-                }
-
-                if self.is_allocated_on_disk(bit, bitmaps) {
-                    all_free = false;
-                    break;
-                }
-
-                let phys_block = bit; // physical block number = bit index
-                if phys_block >= self.total_blocks {
-                    all_free = false;
-                    break;
-                }
-
-                if self.reserved_blocks.contains(&phys_block) {
-                    all_free = false;
-                    break;
-                }
-
-                if self.pending_free.contains(&phys_block) {
-                    all_free = false;
-                    break;
-                }
-            }
-
-            if all_free {
-                candidate_start = Some(i);
-                break;
-            }
-        }
-
-        // If not found with exact min_blocks, try first-fit for any length >= min_blocks
-        if candidate_start.is_none() {
-            // First-fit: find any run of at least min_blocks contiguous clear bits
-            // skipping reserved/pending_free
-            let mut run_start: Option<u64> = None;
-            let mut run_len: u64 = 0;
-
-            for i in 0..=global_max_bit.min(32767) {
-                // Skip if reserved or pending_free at this bit
-                let phys_block = i;
-                if phys_block < self.total_blocks
-                    && (self.reserved_blocks.contains(&phys_block)
-                        || self.pending_free.contains(&phys_block))
-                {
-                    // Hit a blocked bit - reset run tracking
-                    if run_len >= min_blocks {
-                        candidate_start = run_start;
-                        break;
-                    }
-                    run_start = None;
-                    run_len = 0;
-                    continue;
-                }
-
-                if !self.is_allocated_on_disk(i, bitmaps) {
-                    if run_start.is_none() {
-                        run_start = Some(i);
-                    }
-                    run_len += 1;
-                } else {
-                    if run_len >= min_blocks {
-                        candidate_start = run_start;
-                        break;
-                    }
-                    run_start = None;
-                    run_len = 0;
-                }
-            }
-
-            // Check final run
-            if run_len >= min_blocks && candidate_start.is_none() {
-                candidate_start = run_start;
-            }
-        }
-
-        if let Some(start) = candidate_start {
-            if start.saturating_add(min_blocks) <= global_max_bit.saturating_add(1) {
-                // Set bits as allocated in all affected bitmap blocks
-                for i in 0..(min_blocks as u32) {
-                    let bit = start.saturating_add(i as u64);
-                    let block_idx = (bit / BITS_PER_BLOCK) as usize;
-                    let bit_in_block = bit % BITS_PER_BLOCK;
-                    if block_idx < bitmaps.len() {
-                        bitmaps[block_idx].set_allocated(bit_in_block);
-                    }
-                }
-                self.mark_dirty(0);
-                return Ok(start); // return physical block number
-            }
-        }
-
-        Err(MgfsError::NoSpace)
+        Ok(start)
     }
 
-    /// Reserve a run without allocating (for deferred allocation).
-    ///
-    /// Rejects already-allocated, reserved, or pending_free blocks.
-    /// Reserves the full run starting at hint_phys.
+    /// Reserve exactly `min_blocks` at `hint_phys` without touching the bitmap.
     pub fn reserve(
         &mut self,
         min_blocks: u64,
         max_blocks: u64,
         hint_phys: u64,
-        bitmaps: &mut [BitmapBlock],
+        bitmaps: &[BitmapBlock],
     ) -> Result<u64> {
-        self.validate_min_max(min_blocks, max_blocks)?;
-
-        let min_blocks_u32 = min_blocks as u32;
-
-        // Reserve the full run starting at hint_phys
-        // hint_phys is a physical block number (bit index == physical block number)
-        // We reserve bits hint_phys .. hint_phys + min_blocks_u32 - 1
-
-        // Validate that the entire run is within [0, total_blocks)
-        if hint_phys >= self.total_blocks {
+        if min_blocks > max_blocks {
             return Err(MgfsError::InvalidInput);
         }
-
-        // Check that none of the blocks in the run are already allocated/reserved/pending_free
-        let mut all_ok = true;
-        for i in 0..min_blocks_u32.into() {
-            let phys_block = hint_phys + i;
-
-            if phys_block >= self.total_blocks {
-                all_ok = false;
-                break;
-            }
-
-            if self.is_allocated_on_disk(phys_block, bitmaps)
-                || self.is_reserved(phys_block)
-                || self.is_pending_free(phys_block)
-            {
-                all_ok = false;
-                break;
-            }
-        }
-
-        if !all_ok {
+        self.check_coverage(bitmaps)?;
+        let end = self.data_range_end(hint_phys, min_blocks)?;
+        if !(hint_phys..end).all(|b| self.is_free(b, bitmaps)) {
             return Err(MgfsError::NoSpace);
         }
-
-        // Reserve the blocks
-        for i in 0..min_blocks_u32.into() {
-            let phys_block = hint_phys + i;
-            if phys_block < self.total_blocks {
-                self.reserved_blocks.insert(phys_block);
-            }
-        }
-
+        self.reserved_blocks.extend(hint_phys..end);
         Ok(hint_phys)
     }
 
-    /// Commit reserved blocks - removes the reservation
-    pub fn commit_reserved(&mut self, phys_block: u64, len: u64) -> Result<()> {
-        if !self.reserved_blocks.contains(&phys_block) {
+    /// Turn a reservation into an allocation. All or nothing.
+    pub fn commit_reserved(
+        &mut self,
+        phys_block: u64,
+        len: u64,
+        bitmaps: &mut [BitmapBlock],
+    ) -> Result<()> {
+        self.check_coverage(bitmaps)?;
+        let end = self.data_range_end(phys_block, len)?;
+        if !(phys_block..end).all(|b| self.reserved_blocks.contains(&b) && !bit_set(bitmaps, b)) {
             return Err(MgfsError::InvalidInput);
         }
-        // Remove the reserved run starting at phys_block of length len
-        let len_u64 = len;
-        for i in 0..len_u64 {
-            let bit = phys_block + i;
-            if bit < self.total_blocks {
-                self.reserved_blocks.remove(&bit);
-            }
+        for bit in phys_block..end {
+            self.set_bit(bit, true, bitmaps);
+            self.reserved_blocks.remove(&bit);
         }
         Ok(())
     }
 
-    /// Release reserved blocks
+    /// Drop the reservation on one block.
     pub fn release_reserved(&mut self, phys_block: u64) -> Result<()> {
         if !self.reserved_blocks.remove(&phys_block) {
             return Err(MgfsError::InvalidInput);
@@ -487,57 +297,25 @@ impl BlockAllocator {
         Ok(())
     }
 
-    /// Deferred free: clear bit and add to pending_free.
-    /// Rejects freeing a bit that is already 0 or already in pending_free.
-    pub fn free_deferred(
-        &mut self,
-        phys_block: u64,
-        bitmaps: &mut [BitmapBlock],
-    ) -> Result<()> {
-        // Reject if already free (bit is 0) - check if bit is already clear
-        if phys_block < self.total_blocks && !self.is_allocated_on_disk(phys_block, bitmaps) {
-            // Bit is already 0, this would be a double-free
+    /// Free a block; it cannot be reused until `flush_pending_free`.
+    pub fn free_deferred(&mut self, phys_block: u64, bitmaps: &mut [BitmapBlock]) -> Result<()> {
+        self.check_coverage(bitmaps)?;
+        self.data_range_end(phys_block, 1)?;
+        if self.pending_free.contains(&phys_block) || !bit_set(bitmaps, phys_block) {
             return Err(MgfsError::InvalidInput);
         }
-
-        // Reject if already in pending_free
-        if self.pending_free.contains(&phys_block) {
-            return Err(MgfsError::InvalidInput); // Double free
-        }
-
-        // Clear the bit
-        let bit = phys_block; // bit index == physical block number
-        if bit < BITS_PER_BLOCK {
-            bitmaps[0].clear_allocated(bit);
-        }
-        self.mark_dirty(0);
-
+        self.set_bit(phys_block, false, bitmaps);
         self.pending_free.insert(phys_block);
         Ok(())
     }
 
-    /// Helper: check if a bit is allocated on disk (in any of the bitmap blocks)
-    fn is_allocated_on_disk(&self, phys_block: u64, bitmaps: &[BitmapBlock]) -> bool {
-        let bit = phys_block; // bit index == physical block number
-        if bit >= BITS_PER_BLOCK {
-            return false;
-        }
-        let block_idx = (bit / BITS_PER_BLOCK) as usize;
-        let bit_in_block = bit % BITS_PER_BLOCK;
-        if block_idx < bitmaps.len() {
-            bitmaps[block_idx].is_allocated(bit_in_block)
-        } else {
-            false
-        }
-    }
-
-    /// Flush pending free blocks (allow reallocation)
     pub fn flush_pending_free(&mut self) {
         self.pending_free.clear();
     }
 
-    fn mark_dirty(&mut self, _block_idx: usize) {
-        // Track for WAL dirty block reporting
+    /// Dirty bitmap block indices, sorted. Clears the set.
+    pub fn take_dirty(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.dirty).into_iter().collect()
     }
 }
 
@@ -546,7 +324,6 @@ pub struct InodeBitmap {
     data: BitmapBlock,
     reserved_ino: u64,
     total_inos: u64,
-    inode_bitmap_blocks: u64,
 }
 
 impl InodeBitmap {
@@ -561,14 +338,13 @@ impl InodeBitmap {
             data,
             reserved_ino: 1,
             total_inos,
-            inode_bitmap_blocks,
         }
     }
 
     /// Set padding bits [inode_count, inode_bitmap_blocks * 32768) to 1 (allocated)
     fn set_padding_bits(data: &mut BitmapBlock, total_inos: u64, inode_bitmap_blocks: u64) {
         let padding_start = total_inos as u64;
-        let padding_end = (inode_bitmap_blocks * BITS_PER_BLOCK);
+        let padding_end = inode_bitmap_blocks * BITS_PER_BLOCK;
 
         // Only set padding bits if they exist within the block
         if padding_start < BITS_PER_BLOCK && padding_end > padding_start {
@@ -583,7 +359,7 @@ impl InodeBitmap {
         if ino == 0 || ino > self.total_inos {
             return false;
         }
-        self.data.is_allocated((ino - 1))
+        self.data.is_allocated(ino - 1)
     }
 
     /// Allocate an inode
@@ -595,7 +371,7 @@ impl InodeBitmap {
         }
 
         if ino == self.reserved_ino {
-            return Err(MgfsError::InvalidInput); // Can't free ROOT_INO
+            return Err(MgfsError::InvalidInput); // root is always allocated
         }
 
         if ino > self.total_inos {
@@ -643,7 +419,11 @@ impl InodeBitmap {
         }
 
         // Verify padding bits [inode_count, inode_bitmap_blocks * 32768) are set to 1
-        Self::validate_padding_bits(data, total_inos, inode_bitmap_blocks);
+        // v1 limit: the inode bitmap is a single block.
+        if inode_bitmap_blocks != 1 || total_inos > BITS_PER_BLOCK {
+            return Err(MgfsError::InvalidInput);
+        }
+        Self::validate_padding_bits(data, total_inos)?;
 
         let mut bitmap = Self::new(total_inos, inode_bitmap_blocks);
         bitmap.data = *data;
@@ -651,20 +431,12 @@ impl InodeBitmap {
         Ok(bitmap)
     }
 
-    /// Validate padding bits [inode_count, inode_bitmap_blocks * 32768) are set to 1
-    fn validate_padding_bits(data: &BitmapBlock, total_inos: u64, inode_bitmap_blocks: u64) {
-        let padding_start = total_inos as u64;
-        let padding_end = (inode_bitmap_blocks * BITS_PER_BLOCK);
-
-        // Only validate padding bits that exist within the block
-        if padding_start < BITS_PER_BLOCK && padding_end > padding_start {
-            for bit in padding_start..padding_end.min(BITS_PER_BLOCK) {
-                if !data.is_allocated(bit) {
-                    // Padding bit should be 1 (allocated) but is 0 (free) - this is corrupt
-                    // But we don't panic; we just note it and continue
-                }
-            }
+    /// Every bit from `total_inos` to the end of the block must be 1.
+    fn validate_padding_bits(data: &BitmapBlock, total_inos: u64) -> Result<()> {
+        if (total_inos..BITS_PER_BLOCK).any(|bit| !data.is_allocated(bit)) {
+            return Err(MgfsError::Corrupt);
         }
+        Ok(())
     }
 
     /// Encode to device format
@@ -713,557 +485,164 @@ pub fn format_bitmaps(
     bitmaps
 }
 
-/// Load bitmap blocks from device, validating metadata bits
+/// Read the block bitmap and check that metadata and padding bits are set.
 pub fn load_bitmaps<D: BlockDevice>(
     dev: &D,
     block_bitmap_start: u64,
     block_bitmap_blocks: u64,
-    inode_bitmap_blocks: u64,
+    data_start: u64,
+    total_blocks: u64,
 ) -> Result<Vec<BitmapBlock>> {
-    let mut bitmaps = vec![BitmapBlock::new(); block_bitmap_blocks as usize];
-
-    // Load each bitmap block from device, starting at block_bitmap_start (NOT data_start)
-    for i in 0..block_bitmap_blocks as usize {
-        let physical_offset = block_bitmap_start + i as u64;
-        let mut buf = [0u8; BLOCK_SIZE];
-        dev.read_block(physical_offset, &mut buf)?;
-
-        bitmaps[i] = BitmapBlock::from_bytes(buf);
+    let bits = block_bitmap_blocks
+        .checked_mul(BITS_PER_BLOCK)
+        .ok_or(MgfsError::InvalidInput)?;
+    if block_bitmap_blocks == 0 || data_start > total_blocks || total_blocks > bits {
+        return Err(MgfsError::InvalidInput);
     }
 
+    let mut bitmaps = Vec::new();
+    for i in 0..block_bitmap_blocks {
+        let block = block_bitmap_start
+            .checked_add(i)
+            .ok_or(MgfsError::InvalidInput)?;
+        let mut buf = [0u8; BLOCK_SIZE];
+        dev.read_block(block, &mut buf)?;
+        bitmaps.push(BitmapBlock::from_bytes(buf));
+    }
+
+    if (0..data_start).chain(total_blocks..bits).any(|b| !bit_set(&bitmaps, b)) {
+        return Err(MgfsError::Corrupt);
+    }
     Ok(bitmaps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_device::MemBlockDevice;
 
-    #[test]
-    fn test_bitmap_block_is_allocated() {
-        let mut block = BitmapBlock::new();
-        assert!(!block.is_allocated(0));
-        assert!(!block.is_allocated(100));
-        assert!(!block.is_allocated(32767));
+    const T: u64 = 40000;
+    const D: u64 = 1024;
 
-        block.set_allocated(0);
-        assert!(block.is_allocated(0));
-        assert!(!block.is_allocated(1));
-        assert!(!block.is_allocated(32767));
-
-        block.set_allocated(32767);
-        assert!(block.is_allocated(32767));
+    fn setup() -> (BlockAllocator, Vec<BitmapBlock>) {
+        (BlockAllocator::new(T, D, 2), format_bitmaps(D, T, 2))
     }
 
-    #[test]
-    fn test_bitmap_block_clear_allocated() {
-        let mut block = BitmapBlock::new();
-        block.set_allocated(50);
-        assert!(block.is_allocated(50));
-
-        block.clear_allocated(50);
-        assert!(!block.is_allocated(50));
-    }
-
-    #[test]
-    fn test_bitmap_find_free_run_no_wraparound() {
-        let mut block = BitmapBlock::new();
-        // Allocate blocks 10-19
-        for i in 10..20 {
-            block.set_allocated(i);
-        }
-
-        // Find run of 5 starting from 0 - should find at bit 0
-        let result = block.find_free_run(0, 5);
-        assert!(result.is_some());
-        let (start, len) = result.unwrap();
-        assert_eq!(start, 0);
-        assert!(len >= 5);
-
-        // Find run starting near allocated region - should NOT wraparound to 0
-        let result = block.find_free_run(15, 5);
-        // Should find at bit 20 or later, not wrap to 0
-        assert!(result.is_some());
-        let (start, len) = result.unwrap();
-        // start should be >= 15, should not be 0 due to wraparound
-        assert!(
-            start >= 15 || len < 5,
-            "find_free_run should not wraparound across block boundary: start={}, len={}",
-            start, len
-        );
-    }
-
-    #[test]
-    fn test_bitmap_find_free_run_out_of_bounds() {
-        let block = BitmapBlock::new();
-        // Request starting beyond block size
-        let result = block.find_free_run(32768, 1);
-        assert!(result.is_none());
-
-        let result = block.find_free_run(100000, 1);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_block_allocator_new_with_geometry() {
-        let allocator = BlockAllocator::new(
-            2048,           // total_blocks
-            1024,           // data_start
-            1536,           // block_bitmap_start
-            1,              // block_bitmap_blocks
-        );
-        assert_eq!(allocator.total_blocks, 2048);
-        assert_eq!(allocator.data_start, 1024);
-        assert_eq!(allocator.block_bitmap_start, 1536);
-        assert_eq!(allocator.block_bitmap_blocks, 1);
-    }
-
-    #[test]
-    fn test_block_allocator_alloc_run_physical_coordinates() {
-        let mut allocator = BlockAllocator::new(
-            2048,           // total_blocks
-            1024,           // data_start
-            1536,           // block_bitmap_start
-            1,              // block_bitmap_blocks
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Allocate block 1536 (physical block number = bit index)
-        let result = allocator.alloc_run(1, 1, 1536, &mut bitmaps);
-        assert!(result.is_ok());
-        let phys_block = result.unwrap();
-        assert_eq!(phys_block, 1536);
-    }
-
-    #[test]
-    fn test_block_allocator_reserve_full_run() {
-        let mut allocator = BlockAllocator::new(
-            2048,           // total_blocks
-            1024,           // data_start
-            1536,           // block_bitmap_start
-            1,              // block_bitmap_blocks
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Reserve blocks starting at 1536 for 5 blocks
-        let reserved = allocator.reserve(5, 10, 1536, &mut bitmaps).unwrap();
-        assert_eq!(reserved, 1536);
-
-        // Verify blocks are reserved
-        for i in 0..5u64 {
-            let phys = 1536 + i;
-            assert!(allocator.is_reserved(phys));
+    fn fill(bm: &mut [BitmapBlock], from: u64, to: u64) {
+        for b in from..to {
+            bm[(b / BITS_PER_BLOCK) as usize].set_allocated(b % BITS_PER_BLOCK);
         }
     }
 
     #[test]
-    fn test_block_allocator_reserve_rejects_allocated() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // First allocate a block
-        let phys = allocator.alloc_run(1, 1, 1536, &mut bitmaps).unwrap();
-
-        // Now try to reserve the same block - should fail
-        let result = allocator.reserve(1, 1, 1536, &mut bitmaps);
-        assert!(result.is_err());
+    fn find_free_run_no_wraparound() {
+        let mut b = BitmapBlock::new();
+        for i in 5..32765 {
+            b.set_allocated(i);
+        }
+        assert_eq!(b.find_free_run(32765, 5), None);
     }
 
     #[test]
-    fn test_block_allocator_reserve_rejects_pending_free() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Allocate a block
-        let phys = allocator.alloc_run(1, 1, 1536, &mut bitmaps).unwrap();
-
-        // Free it deferred
-        allocator.free_deferred(phys, &mut bitmaps).unwrap();
-
-        // Now try to reserve it - should fail
-        let result = allocator.reserve(1, 1, 1536, &mut bitmaps);
-        assert!(result.is_err());
+    fn second_bitmap_block() {
+        let (mut a, mut bm) = setup();
+        assert_eq!(a.alloc_run(1, 1, 35000, &mut bm).unwrap(), 35000);
+        assert!(bit_set(&bm, 35000));
+        assert_eq!(a.take_dirty(), vec![1]);
+        assert!(a.take_dirty().is_empty());
+        fill(&mut bm, D, 32768);
+        assert_eq!(a.alloc_run(1, 1, 0, &mut bm).unwrap(), 32768);
     }
 
     #[test]
-    fn test_block_allocator_commit_reserved() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
+    fn hint_out_of_range_falls_through() {
+        let (mut a, mut bm) = setup();
+        assert_eq!(a.alloc_run(1, 1, T + 50, &mut bm).unwrap(), D);
+    }
 
-        // Reserve blocks
-        allocator.reserve(3, 3, 1536, &mut bitmaps).unwrap();
+    #[test]
+    fn full_scan_finds_slot_below_hint_and_last_block() {
+        let (mut a, mut bm) = setup();
+        fill(&mut bm, D + 1, T);
+        assert_eq!(a.alloc_run(1, 1, 2000, &mut bm).unwrap(), D);
+        let (mut a, mut bm) = setup();
+        fill(&mut bm, D, T - 1);
+        assert_eq!(a.alloc_run(1, 1, D, &mut bm).unwrap(), T - 1);
+        assert!(matches!(a.alloc_run(1, 1, D, &mut bm), Err(MgfsError::NoSpace)));
+    }
 
-        // Commit the reservation
-        let result = allocator.commit_reserved(1536, 3);
-        assert!(result.is_ok());
+    #[test]
+    fn freed_block_waits_for_flush() {
+        let (mut a, mut bm) = setup();
+        let p = a.alloc_run(1, 1, D, &mut bm).unwrap();
+        a.free_deferred(p, &mut bm).unwrap();
+        assert!(a.free_deferred(p, &mut bm).is_err());
+        assert_ne!(a.alloc_run(1, 1, p, &mut bm).unwrap(), p);
+        a.flush_pending_free();
+        assert_eq!(a.alloc_run(1, 1, p, &mut bm).unwrap(), p);
+    }
 
-        // Blocks should no longer be reserved
-        for i in 0..3u64 {
-            let phys = 1536 + i;
-            assert!(!allocator.is_reserved(phys));
+    #[test]
+    fn free_rejects_outside_data_region() {
+        let (mut a, mut bm) = setup();
+        for p in [0, D - 1, T, u64::MAX] {
+            assert!(a.free_deferred(p, &mut bm).is_err());
         }
     }
 
     #[test]
-    fn test_block_allocator_free_deferred_rejects_already_free() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Try to free a block that was never allocated
-        let result = allocator.free_deferred(1536, &mut bitmaps);
-        assert!(result.is_err());
+    fn reserve_and_commit() {
+        let (mut a, mut bm) = setup();
+        a.reserve(2, 2, D, &bm).unwrap();
+        assert!(a.reserve(1, 1, D, &bm).is_err());
+        assert!(a.commit_reserved(D, 3, &mut bm).is_err());
+        assert!(a.commit_reserved(D, 0, &mut bm).is_err());
+        assert!(!bit_set(&bm, D) && a.take_dirty().is_empty());
+        assert_eq!(a.alloc_run(1, 1, D, &mut bm).unwrap(), D + 2);
+        a.commit_reserved(D, 2, &mut bm).unwrap();
+        assert!(bit_set(&bm, D) && bit_set(&bm, D + 1));
+        assert!(a.release_reserved(D).is_err());
     }
 
     #[test]
-    fn test_block_allocator_free_deferred_rejects_double_free() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Allocate a block
-        let phys = allocator.alloc_run(1, 1, 1536, &mut bitmaps).unwrap();
-
-        // Free it deferred
-        allocator.free_deferred(phys, &mut bitmaps).unwrap();
-
-        // Try to free again - should fail
-        let result = allocator.free_deferred(phys, &mut bitmaps);
-        assert!(result.is_err());
+    fn reserve_rejects_metadata_and_overflow() {
+        let (mut a, bm) = setup();
+        assert!(a.reserve(1, 1, 0, &bm).is_err());
+        assert!(a.reserve(2, 2, T - 1, &bm).is_err());
+        assert!(a.reserve(u64::MAX, u64::MAX, D, &bm).is_err());
     }
 
     #[test]
-    fn test_block_allocator_free_deferred_then_flush() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Allocate a block
-        let phys = allocator.alloc_run(1, 1, 1536, &mut bitmaps).unwrap();
-
-        // Free it deferred
-        allocator.free_deferred(phys, &mut bitmaps).unwrap();
-
-        // Should not be able to reallocate (pending_free is set)
-        let result = allocator.alloc_run(1, 1, 0, &mut bitmaps);
-        // Note: this may or may not succeed depending on implementation,
-        // but pending_free should be tracking the block
-
-        // Flush pending free
-        allocator.flush_pending_free();
-
-        // Now should be able to reallocate
-        let result = allocator.alloc_run(1, 1, 0, &mut bitmaps);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_inode_bitmap_protects_root() {
-        let mut bitmap = InodeBitmap::new(100, 1);
-
-        // Can't free ROOT_INO
-        assert!(bitmap.free_ino(1).is_err());
-
-        // Can't double-allocate
-        assert!(bitmap.alloc_ino(5).is_ok());
-        assert!(bitmap.alloc_ino(5).is_err());
-    }
-
-    #[test]
-    fn test_inode_bitmap_rejects_ino_above_total() {
-        let mut bitmap = InodeBitmap::new(100, 1);
-
-        // Allocate ino 101 when total_inos = 100 - should fail, not panic
-        let result = bitmap.alloc_ino(101);
-        assert!(matches!(result, Err(MgfsError::InvalidInput)));
-
-        // Free ino 101 when total_inos = 100 - should fail, not panic
-        let result = bitmap.free_ino(101);
-        assert!(matches!(result, Err(MgfsError::InvalidInput)));
-    }
-
-    #[test]
-    fn test_inode_bitmap_load_valid() {
-        let mut block = BitmapBlock::new();
-        // Set bit 0 (ROOT_INO) - must be set
-        block.set_allocated(0);
-
-        let result = InodeBitmap::load(&block, 100, 1);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_inode_bitmap_load_corrupt_root_cleared() {
-        let mut block = BitmapBlock::new();
-        // Clear bit 0 (ROOT_INO) - should corrupt load
-        block.clear_allocated(0);
-
-        let result = InodeBitmap::load(&block, 100, 1);
-        assert!(matches!(result, Err(MgfsError::Corrupt)));
-    }
-
-    #[test]
-    fn test_format_bitmaps_sets_metadata_and_padding_to_1() {
-        let data_start = 1024u64;
-        let total_blocks = 2048u64;
-        let block_bitmap_blocks = 1u64;
-
-        let bitmaps = format_bitmaps(data_start, total_blocks, block_bitmap_blocks);
-
-        // Bit 0 should be 1 (metadata, since 0 < data_start = 1024)
-        assert!(bitmaps[0].is_allocated(0), "Bit 0 should be allocated (metadata)");
-
-        // Bit 500 should be 1 (metadata, since 500 < 1024)
-        assert!(bitmaps[0].is_allocated(500), "Bit 500 should be allocated (metadata)");
-
-        // Bit 1024 should be 0 (first data block, since 1024 >= data_start and 1024 < total_blocks)
-        assert!(!bitmaps[0].is_allocated(1024), "Bit 1024 should be free (data block)");
-
-        // Bit 2047 should be 0 (last data block, since 2047 >= data_start and 2047 < total_blocks)
-        assert!(!bitmaps[0].is_allocated(2047), "Bit 2047 should be free (data block)");
-
-        // Bit 32767 (last bit in block) should be 1 if it's padding
-        // total_blocks=2048, so bits 2048..32767 are padding and should be 1
-        assert!(
-            bitmaps[0].is_allocated(32767),
-            "Bit 32767 should be allocated (padding)"
-        );
-    }
-
-    #[test]
-    fn test_format_bitmaps_leave_data_blocks_zero() {
-        let data_start = 1024u64;
-        let total_blocks = 2048u64;
-        let block_bitmap_blocks = 1u64;
-
-        let bitmaps = format_bitmaps(data_start, total_blocks, block_bitmap_blocks);
-
-        // All bits in [data_start, total_blocks) = [1024, 2048) should be 0 (free)
-        for bit in 1024..2048 {
-            assert!(
-                !bitmaps[0].is_allocated(bit),
-                "Bit {} should be free (data block)",
-                bit
-            );
+    fn load_validates_metadata_and_padding() {
+        let dev = MemBlockDevice::new(16).unwrap();
+        let good = format_bitmaps(D, T, 2);
+        dev.write_block(3, good[0].as_bytes()).unwrap();
+        dev.write_block(4, good[1].as_bytes()).unwrap();
+        assert_eq!(load_bitmaps(&dev, 3, 2, D, T).unwrap(), good);
+        for (idx, bit) in [(0, 5), (1, T - BITS_PER_BLOCK)] {
+            let mut bad = good[idx];
+            bad.clear_allocated(bit);
+            dev.write_block(3 + idx as u64, bad.as_bytes()).unwrap();
+            assert!(matches!(load_bitmaps(&dev, 3, 2, D, T), Err(MgfsError::Corrupt)));
+            dev.write_block(3 + idx as u64, good[idx].as_bytes()).unwrap();
         }
     }
 
     #[test]
-    fn test_load_bitmaps_from_block_bitmap_start() {
-        use crate::block_device::MemBlockDevice;
-
-        let dev = MemBlockDevice::new(4096 * 10).unwrap(); // 10 blocks
-
-        // Initialize superblock-like geometry
-        let block_bitmap_start: u64 = 2; // after superblock(1) + journal(1 or more)
-        let block_bitmap_blocks: u64 = 1;
-        let _inode_bitmap_blocks: u64 = 1;
-
-        let result = load_bitmaps(&dev, block_bitmap_start, block_bitmap_blocks, _inode_bitmap_blocks);
-        // Should succeed and return bitmap blocks
-        assert!(result.is_ok());
-        let bitmaps = result.unwrap();
-        assert_eq!(bitmaps.len(), 1);
-    }
-
-    #[test]
-    fn test_multi_block_bitmap_addressing() {
-        // Test that find_free_run correctly computes (bit / 32768, bit % 32768)
-        let mut bitmaps = vec![
-            BitmapBlock::new(), // block 0: bits 0..32767
-            BitmapBlock::new(), // block 1: bits 32768..65535
-        ];
-
-        // Set bit 40000 as allocated
-        // block_idx = 40000 / 32768 = 1, bit_in_block = 40000 % 32768 = 7232
-        bitmaps[1].set_allocated(7232); // This sets bit 40000 in block 1
-
-        // Check is_allocated(40000) - should find it in block 1
-        let bit = 40000u64;
-        let block_idx = (bit / BITS_PER_BLOCK) as usize;
-        let bit_in_block = bit % BITS_PER_BLOCK;
-
-        assert_eq!(
-            block_idx, 1,
-            "Block index for bit 40000 should be 1"
-        );
-        assert_eq!(
-            bit_in_block, 7232,
-            "Bit in block for bit 40000 should be 7232"
-        );
-
-        // Verify the bit is set in the right block
-        assert!(
-            bitmaps[block_idx].is_allocated(bit_in_block),
-            "Bit {} should be allocated in block {}",
-            bit,
-            block_idx
-        );
-    }
-
-    #[test]
-    fn test_block_allocator_no_space_when_hint_outside_valid_range() {
-        let mut allocator = BlockAllocator::new(
-            100,          // total_blocks = 100
-            64,           // data_start = 64
-            0,            // block_bitmap_start = 0
-            1,            // block_bitmap_blocks = 1 (32768 bits, way more than we need)
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Try to allocate with hint at block 200 (outside total_blocks=100)
-        let result = allocator.alloc_run(1, 1, 200, &mut bitmaps);
-        assert!(matches!(result, Err(MgfsError::NoSpace)));
-    }
-
-    #[test]
-    fn test_block_allocator_full_scan_finds_run() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Fill bits 0-49 as allocated (these represent blocks 0-49, which are below data_start=1024)
-        for i in 0..50u64 {
-            bitmaps[0].set_allocated(i);
+    fn inode_bitmap_padding_and_root() {
+        let good = InodeBitmap::new(100, 1).encode();
+        assert!(InodeBitmap::load(&good, 100, 1).is_ok());
+        for bit in [0, 100, 32767] {
+            let mut bad = good;
+            bad.clear_allocated(bit);
+            assert!(InodeBitmap::load(&bad, 100, 1).is_err());
         }
-
-        // Search for a run of 1 block starting from hint 2000 (should find it since bits are 0)
-        let result = allocator.alloc_run(1, 1, 2000, &mut bitmaps);
-        assert!(result.is_ok());
-        let phys_block = result.unwrap();
-        // Should return block 2000 (physical block number = bit index)
-        assert_eq!(phys_block, 2000);
-    }
-
-    #[test]
-    fn test_inode_bitmap_padding_bits_set_on_new() {
-        // Test that new InodeBitmap sets padding bits to 1
-        let bitmap = InodeBitmap::new(100, 1);
-
-        // Bit 0 should be set (ROOT_INO)
-        assert!(bitmap.is_allocated(1), "Inode 1 (ROOT_INO) should be allocated");
-    }
-
-    #[test]
-    fn test_format_bitmaps_returns_correct_vec_len() {
-        let data_start = 1024u64;
-        let total_blocks = 2048u64;
-        let block_bitmap_blocks = 2u64;
-
-        let bitmaps = format_bitmaps(data_start, total_blocks, block_bitmap_blocks);
-        assert_eq!(
-            bitmaps.len(), 2,
-            "format_bitmaps should return block_bitmap_blocks blocks"
-        );
-    }
-
-    #[test]
-    fn test_format_bitmaps_blocks_independence() {
-        // Test that each bitmap block has its own bit range
-        let data_start = 1024u64;
-        let total_blocks = 2048u64;
-        let block_bitmap_blocks = 2u64;
-
-        let bitmaps = format_bitmaps(data_start, total_blocks, block_bitmap_blocks);
-
-        // Block 0 should have bits 0..32767
-        // Bit 0 should be 1 (metadata)
-        assert!(bitmaps[0].is_allocated(0), "Block 0 bit 0 should be allocated");
-
-        // Block 1 should have bits 32768..65535 (bit 0 in block 1 = physical block 32768)
-        // Bit 0 in block 1 is padding (32768 >= total_blocks=2048) so must be 1
-        assert!(bitmaps[1].is_allocated(0), "Block 1 bit 0 should be allocated (padding)");
-    }
-
-    #[test]
-    fn test_block_allocator_reserve_then_commit_reserved() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-
-        // Reserve 3 blocks starting at 1536
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-        let reserved = allocator.reserve(3, 3, 1536, &mut bitmaps).unwrap();
-        assert_eq!(reserved, 1536);
-
-        // Commit the reservation
-        let result = allocator.commit_reserved(1536, 3);
-        assert!(result.is_ok());
-
-        // Blocks should no longer be reserved and can be reallocated
-        let result = allocator.alloc_run(1, 1, 1536, &mut bitmaps);
-        assert!(result.is_ok());
-        let phys = result.unwrap();
-        assert_eq!(phys, 1536);
-    }
-
-    #[test]
-    fn test_block_allocator_alloc_run_skips_reserved_even_when_hint_points_at_them() {
-        let mut allocator = BlockAllocator::new(
-            2048,
-            1024,
-            1536,
-            1,
-        );
-        let mut bitmaps = vec![BitmapBlock::new(); 1];
-
-        // Reserve a block at 1536
-        allocator.reserve(1, 1, 1536, &mut bitmaps).unwrap();
-
-        // Try to alloc_run with hint at the reserved block - should skip it
-        let result = allocator.alloc_run(1, 1, 1536, &mut bitmaps);
-        // Should either fail with NoSpace or find another block
-        // Since we reserved 1536, it should not return 1536
-        assert!(result.is_err() || result.unwrap() != 1536,
-            "alloc_run should skip reserved blocks even when hint points at them");
-    }
-
-    #[test]
-    fn test_inode_bitmap_alloc_ino_rejects_zero() {
-        let mut bitmap = InodeBitmap::new(100, 1);
-
-        let result = bitmap.alloc_ino(0);
-        assert!(matches!(result, Err(MgfsError::InvalidInput)));
-    }
-
-    #[test]
-    fn test_inode_bitmap_free_ino_rejects_zero() {
-        let mut bitmap = InodeBitmap::new(100, 1);
-
-        let result = bitmap.free_ino(0);
-        assert!(matches!(result, Err(MgfsError::InvalidInput)));
+        assert!(InodeBitmap::load(&good, 100, 2).is_err());
+        let mut b = InodeBitmap::new(100, 1);
+        assert!(b.alloc_ino(1).is_err() && b.alloc_ino(101).is_err() && b.alloc_ino(0).is_err());
+        b.alloc_ino(2).unwrap();
+        assert!(b.alloc_ino(2).is_err());
+        b.free_ino(2).unwrap();
+        assert!(b.free_ino(2).is_err() && b.free_ino(1).is_err());
     }
 }
