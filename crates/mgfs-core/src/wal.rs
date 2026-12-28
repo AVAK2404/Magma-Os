@@ -105,13 +105,21 @@ impl TxBegin {
         })
     }
 
-    pub fn validate_target_blocks(&self, total_blocks: u64) -> Result<()> {
+    pub fn validate_target_blocks(
+        &self,
+        total_blocks: u64,
+        journal_start: u64,
+        journal_blocks: u64,
+    ) -> Result<()> {
         use std::collections::HashSet;
         let mut seen = HashSet::new();
         for i in 0..self.block_count as usize {
             let tb = self.target_blocks[i];
             // target_blocks must not reference superblocks (0, 1), journal blocks, or out-of-range
             if tb == 0 || tb == 1 {
+                return Err(MgfsError::InvalidInput);
+            }
+            if tb >= journal_start && tb - journal_start < journal_blocks {
                 return Err(MgfsError::InvalidInput);
             }
             if tb >= total_blocks {
@@ -223,13 +231,24 @@ pub struct CommittedTx {
 /// Returns Ok(None) if no valid transaction found or lap protection triggers.
 pub fn scan_next_committed_tx<D: BlockDevice>(
     dev: &D,
+    journal_start: u64,
     journal_blocks: u64,
     journal_tail: u64,
     journal_seq: u64,
     total_blocks: u64,
 ) -> Result<Option<CommittedTx>> {
+    if journal_tail >= journal_blocks || journal_blocks > total_blocks {
+        return Err(MgfsError::InvalidInput);
+    }
+    // Ring index -> physical block.
+    let slot = |n: u64| {
+        journal_start
+            .checked_add((journal_tail + n) % journal_blocks)
+            .ok_or(MgfsError::ArithmeticOverflow)
+    };
+
     let mut rx_begin_buf = [0u8; BLOCK_SIZE];
-    dev.read_block(journal_tail, &mut rx_begin_buf)?;
+    dev.read_block(slot(0)?, &mut rx_begin_buf)?;
 
     let tx_begin = match TxBegin::decode(&rx_begin_buf) {
         Ok(tb) => tb,
@@ -242,7 +261,9 @@ pub fn scan_next_committed_tx<D: BlockDevice>(
     }
 
     // Validate expected_seq = journal_seq + 1
-    let expected_seq = journal_seq + 1;
+    let expected_seq = journal_seq
+        .checked_add(1)
+        .ok_or(MgfsError::ArithmeticOverflow)?;
     if tx_begin.seq != expected_seq {
         return Ok(None);
     }
@@ -254,14 +275,14 @@ pub fn scan_next_committed_tx<D: BlockDevice>(
 
     // Validate target_blocks
     let block_count = tx_begin.block_count as usize;
-    if tx_begin.validate_target_blocks(total_blocks).is_err() {
+    if tx_begin
+        .validate_target_blocks(total_blocks, journal_start, journal_blocks).is_err() {
         return Ok(None);
     }
 
     // Calculate TX_COMMIT position
-    let tx_commit_tail = (journal_tail + 1 + block_count as u64) % journal_blocks;
     let mut rx_commit_buf = [0u8; BLOCK_SIZE];
-    dev.read_block(tx_commit_tail, &mut rx_commit_buf)?;
+    dev.read_block(slot(1 + block_count as u64)?, &mut rx_commit_buf)?;
 
     let tx_commit = match TxCommit::decode(&rx_commit_buf) {
         Ok(tc) => tc,
@@ -276,9 +297,8 @@ pub fn scan_next_committed_tx<D: BlockDevice>(
     // Read all payload blocks
     let mut payloads = Vec::with_capacity(block_count);
     for i in 0..block_count {
-        let payload_offset = (journal_tail + 1 + i as u64) % journal_blocks;
         let mut payload = [0u8; BLOCK_SIZE];
-        dev.read_block(payload_offset, &mut payload)?;
+        dev.read_block(slot(1 + i as u64)?, &mut payload)?;
         payloads.push(payload);
     }
 
@@ -363,5 +383,40 @@ mod tests {
         write_u32_le(&mut encoded, BLOCK_SIZE - 4, 0xDEADBEEF).unwrap();
         let result = TxBegin::decode(&encoded);
         assert!(result.is_err());
+    }
+
+    fn write_tx(dev: &crate::block_device::MemBlockDevice, tail: u64, target: u64) {
+        let begin = TxBegin::new(1, &[target]).unwrap();
+        let payload = [7u8; BLOCK_SIZE];
+        let commit = TxCommit::new(1, 1, compute_payload_crc(&begin, &[&payload]));
+        let slot = |n: u64| 2 + (tail + n) % 512;
+        dev.write_block(slot(0), &begin.encode()).unwrap();
+        dev.write_block(slot(1), &payload).unwrap();
+        dev.write_block(slot(2), &commit.encode()).unwrap();
+    }
+
+    #[test]
+    fn scan_uses_journal_offset_and_wraps() {
+        for tail in [0, 510, 511] {
+            let dev = crate::block_device::MemBlockDevice::new(2000).unwrap();
+            write_tx(&dev, tail, 1500);
+            let tx = scan_next_committed_tx(&dev, 2, 512, tail, 0, 2000).unwrap().unwrap();
+            assert_eq!(tx.journal_tail, (tail + 3) % 512);
+            replay_tx(&dev, &tx).unwrap();
+            let mut out = [0u8; BLOCK_SIZE];
+            dev.read_block(1500, &mut out).unwrap();
+            assert_eq!(out, [7u8; BLOCK_SIZE]);
+        }
+    }
+
+    #[test]
+    fn scan_rejects_journal_targets_and_bad_tail() {
+        for target in [2, 513] {
+            let dev = crate::block_device::MemBlockDevice::new(2000).unwrap();
+            write_tx(&dev, 0, target);
+            assert!(scan_next_committed_tx(&dev, 2, 512, 0, 0, 2000).unwrap().is_none());
+        }
+        let dev = crate::block_device::MemBlockDevice::new(2000).unwrap();
+        assert!(scan_next_committed_tx(&dev, 2, 512, 512, 0, 2000).is_err());
     }
 }
