@@ -52,7 +52,9 @@ impl DirRecord {
         let file_type = read_u8(buf, offset + 11)?;
         let mut name = [0u8; NAME_MAX];
         if name_len > 0 {
-            let name_slice = &buf[offset + 12..offset + 12 + name_len as usize];
+            let name_slice = buf
+                .get(offset + 12..offset + 12 + name_len as usize)
+                .ok_or(MgfsError::Corrupt)?;
             name[..name_len as usize].copy_from_slice(name_slice);
         }
         Ok(Self { ino, rec_len, name_len, file_type, name })
@@ -127,52 +129,58 @@ pub fn lookup_in_block(buf: &[u8; BLOCK_SIZE], name: &[u8]) -> Result<Option<u64
     Ok(None)
 }
 
-pub fn insert_in_block(buf: &mut [u8; BLOCK_SIZE], ino: u64, name: &[u8], file_type: u8) -> Result<()> {
-    if name.is_empty() || name.len() > NAME_MAX {
-        return Err(MgfsError::InvalidInput);
-    }
-    if name.contains(&0) || name.contains(&b'/') {
-        return Err(MgfsError::InvalidInput);
-    }
-    if name == b"." || name == b".." {
-        return Err(MgfsError::InvalidInput);
-    }
+/// Aligned on-disk size of a record with a `name_len`-byte name.
+fn record_len(name_len: usize) -> usize {
+    (DIR_REC_HEADER + name_len + 3) & !3
+}
 
-    // Check for duplicate name within the same directory
+/// All records in a block with their offsets, rejecting a malformed chain.
+fn walk_block(buf: &[u8; BLOCK_SIZE]) -> Result<Vec<(usize, DirRecord)>> {
+    let mut records = Vec::new();
     let mut offset = 0;
     while offset < BLOCK_SIZE {
         let rec = DirRecord::decode(buf, offset)?;
-        if rec.ino != 0 && rec.name_len as usize == name.len() {
-            if &rec.name[..rec.name_len as usize] == name {
-                return Err(MgfsError::AlreadyExists);
-            }
+        let len = rec.rec_len as usize;
+        if len % 4 != 0 || len < record_len(rec.name_len as usize) || offset + len > BLOCK_SIZE {
+            return Err(MgfsError::Corrupt);
         }
-        if rec.rec_len == 0 {
-            break;
-        }
-        offset += rec.rec_len as usize;
+        records.push((offset, rec));
+        offset += len;
+    }
+    Ok(records)
+}
+
+pub fn insert_in_block(buf: &mut [u8; BLOCK_SIZE], ino: u64, name: &[u8], file_type: u8) -> Result<()> {
+    if ino == 0 || name.is_empty() || name.len() > NAME_MAX {
+        return Err(MgfsError::InvalidInput);
+    }
+    if name.contains(&0) || name.contains(&b'/') || name == b"." || name == b".." {
+        return Err(MgfsError::InvalidInput);
     }
 
-    let actual_len = (DIR_REC_HEADER + name.len() + 3) & !3;
-    offset = 0;
-    while offset < BLOCK_SIZE {
-        let rec = DirRecord::decode(buf, offset)?;
-        if rec.ino == 0 && rec.rec_len as usize >= actual_len {
-            let mut new_rec = DirRecord {
-                ino,
-                rec_len: rec.rec_len,
-                name_len: name.len() as u8,
-                file_type,
-                name: [0u8; NAME_MAX],
-            };
-            new_rec.name[..name.len()].copy_from_slice(name);
-            new_rec.encode(buf, offset)?;
-            return Ok(());
+    let records = walk_block(buf)?;
+    if records.iter().any(|(_, r)| r.ino != 0 && &r.name[..r.name_len as usize] == name) {
+        return Err(MgfsError::AlreadyExists);
+    }
+
+    let need = record_len(name.len());
+    for (offset, rec) in records {
+        let used = if rec.ino == 0 { 0 } else { record_len(rec.name_len as usize) };
+        if rec.rec_len as usize - used < need {
+            continue;
         }
-        if rec.rec_len == 0 {
-            break;
+        if used > 0 {
+            write_u16_le(buf, offset + 8, used as u16)?;
         }
-        offset += rec.rec_len as usize;
+        let mut new_rec = DirRecord {
+            ino,
+            rec_len: rec.rec_len - used as u16,
+            name_len: name.len() as u8,
+            file_type,
+            name: [0u8; NAME_MAX],
+        };
+        new_rec.name[..name.len()].copy_from_slice(name);
+        return new_rec.encode_to_block(buf, offset + used);
     }
     Err(MgfsError::NoSpace)
 }
@@ -196,38 +204,25 @@ pub fn is_block_empty(buf: &[u8; BLOCK_SIZE]) -> bool {
 }
 
 pub fn delete_in_block(buf: &mut [u8; BLOCK_SIZE], name: &[u8]) -> Result<()> {
-    let mut offset = 0;
-    while offset < BLOCK_SIZE {
-        let rec = DirRecord::decode(buf, offset)?;
-        if rec.ino != 0 && rec.name_len as usize == name.len() {
-            if &rec.name[..rec.name_len as usize] == name {
-                // Coalesce with preceding deleted record
-                if offset >= MIN_DELETED_REC_LEN {
-                    let prev_rec = DirRecord::decode(buf, offset - MIN_DELETED_REC_LEN)?;
-                    if prev_rec.ino == 0 {
-                        // Previous record is deleted, extend it
-                        let new_rec_len = prev_rec.rec_len + rec.rec_len;
-                        buf[offset - MIN_DELETED_REC_LEN + 8..offset - MIN_DELETED_REC_LEN + 10].copy_from_slice(&new_rec_len.to_le_bytes());
-                        return Ok(());
-                    }
-                }
-                // Mark as deleted
-                buf[offset..offset + 8].copy_from_slice(&[0u8; 8]);
-                write_u16_le(buf, offset + 8, rec.rec_len)?;
-                buf[offset + 10] = FT_FREE;
-                buf[offset + 11] = 0;
-                for b in &mut buf[offset + 12..offset + 12 + rec.name_len as usize] {
-                    *b = 0;
-                }
-                return Ok(());
-            }
-        }
-        if rec.rec_len == 0 {
-            break;
-        }
-        offset += rec.rec_len as usize;
+    let records = walk_block(buf)?;
+    let i = records
+        .iter()
+        .position(|(_, r)| r.ino != 0 && &r.name[..r.name_len as usize] == name)
+        .ok_or(MgfsError::NotFound)?;
+
+    let (mut start, rec) = records[i];
+    let mut end = start + rec.rec_len as usize;
+    // Absorb free neighbours on both sides.
+    if i > 0 && records[i - 1].1.ino == 0 {
+        start = records[i - 1].0;
     }
-    Err(MgfsError::NotFound)
+    if let Some((_, next)) = records.get(i + 1) {
+        if next.ino == 0 {
+            end += next.rec_len as usize;
+        }
+    }
+    buf[start..end].fill(0);
+    write_u16_le(buf, start + 8, (end - start) as u16)
 }
 
 pub fn readdir(buf: &[u8; BLOCK_SIZE], cookie: u64) -> Result<Vec<(u64, u8, Vec<u8>)>> {
@@ -448,5 +443,35 @@ mod tests {
         // Can reuse same name after delete
         delete_in_block(&mut buf, b"test").unwrap();
         assert!(insert_in_block(&mut buf, 200, b"test", FT_REG).is_ok());
+    }
+
+    #[test]
+    fn many_entries_delete_and_reuse() {
+        let mut b = [0u8; BLOCK_SIZE];
+        init_empty_dir_block(&mut b);
+        let names: [&[u8]; 4] = [b"a", b"longer-name.bin", b"c", b"d"];
+        for (i, n) in names.iter().enumerate() {
+            insert_in_block(&mut b, i as u64 + 2, n, FT_REG).unwrap();
+        }
+        validate_block(&b, 100).unwrap();
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(lookup_in_block(&b, n).unwrap(), Some(i as u64 + 2));
+        }
+
+        // Delete middle, then neighbours, checking the block stays valid.
+        for n in [names[1], names[2], names[0]] {
+            delete_in_block(&mut b, n).unwrap();
+            validate_block(&b, 100).unwrap();
+        }
+        assert_eq!(lookup_in_block(&b, b"d").unwrap(), Some(5));
+
+        insert_in_block(&mut b, 9, b"reused", FT_REG).unwrap();
+        validate_block(&b, 100).unwrap();
+        delete_in_block(&mut b, b"reused").unwrap();
+        delete_in_block(&mut b, b"d").unwrap();
+        assert!(is_block_empty(&b));
+        let mut empty = [0u8; BLOCK_SIZE];
+        init_empty_dir_block(&mut empty);
+        assert_eq!(b, empty);
     }
 }
