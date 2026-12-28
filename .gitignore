@@ -1,4 +1,3 @@
-.gitignore
 /target
 *.img
 *.iso
@@ -9,4 +8,3 @@ __pycache__/
 AGENTS.md
 CLAUDE.md
 /graphify-out
-tests/
