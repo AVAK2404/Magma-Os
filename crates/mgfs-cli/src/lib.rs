@@ -9,6 +9,8 @@ use mgfs_core::inode::{Inode, INODE_SIZE};
 use mgfs_core::superblock::{write_superblock_mirror, Superblock};
 use mgfs_core::{MgfsError, Result, BLOCK_SIZE};
 
+mod fsck;
+pub use fsck::fsck;
 pub use mgfs_core::block_device::BlockDevice;
 
 const S_IFDIR: u32 = 0o040000;

@@ -202,7 +202,9 @@ impl Inode {
             }
         } else {
             // non-inline: payload must be zero-padded after extent data
-            if self.payload[self.extent_count as usize * 16..64].iter().any(|&b| b != 0) {
+            if self.extent_count > 4
+                || self.payload[self.extent_count as usize * 16..64].iter().any(|&b| b != 0)
+            {
                 return Err(MgfsError::Corrupt);
             }
         }
