@@ -12,6 +12,7 @@ pub mod error;
 pub mod extent;
 pub mod inode;
 pub mod superblock;
+pub mod fs;
 pub mod wal;
 
 #[cfg(any(test, feature = "test-util"))]
